@@ -29,6 +29,12 @@ namespace ROCKSDB_NAMESPACE {
 
 namespace {
 
+// Returned instead of adding a record to a WAL that MarkWALDamaged() marked.
+IOStatus DamagedWALError(uint64_t wal_number) {
+  return IOStatus::IOError("WAL #" + std::to_string(wal_number) +
+                           " is not written after a failed write");
+}
+
 // The write options a grouped writer was made with, for the query trace.
 TracedWriteOptions TracedOptionsOf(const WriteThread::Writer& writer) {
   TracedWriteOptions options;
@@ -2142,9 +2148,149 @@ void DBImpl::WALIOStatusCheck(const IOStatus& io_status,
     }
     mutex_.Unlock();
   } else {
-    // Force writable file to be continue writable.
-    logs_.back().writer->file()->reset_seen_error();
+    {
+      // Force writable files to be continue writable. The failed one need not
+      // be the current WAL: a sync also syncs older WALs.
+      InstrumentedMutexLock wl(&wal_write_mutex_);
+      for (auto& log : logs_) {
+        if (auto* f = log.writer->file()) {
+          f->reset_seen_error();
+        }
+      }
+    }
+    if (replace_wal_after_write_error_ && failed_wal_sequence_start != 0 &&
+        failed_wal_sequence_start <= failed_wal_sequence) {
+      // The failed write group's record can be in the WAL in full, and then
+      // recovery replays it. Never give its sequence numbers to a later write.
+      assert(failed_wal_sequence > versions_->LastSequence());
+      versions_->SetLastSequence(failed_wal_sequence);
+    }
   }
+}
+
+void DBImpl::MarkWALDamaged(const log::Writer* log_writer) {
+  if (replace_wal_after_write_error_) {
+    damaged_wal_number_.store(log_writer->get_log_number(),
+                              std::memory_order_relaxed);
+  }
+}
+
+Status DBImpl::ReplaceDamagedWAL() {
+  mutex_.AssertHeld();
+  // TODO: plumb Env::IOActivity, Env::IOPriority
+  const WriteOptions write_options;
+  uint64_t damaged_wal_number = 0;
+  {
+    InstrumentedMutexLock wl(&wal_write_mutex_);
+    damaged_wal_number = damaged_wal_number_.load(std::memory_order_relaxed);
+    if (damaged_wal_number != cur_wal_number_) {
+      // A memtable switch has already moved writes to a new WAL
+      damaged_wal_number_.store(0, std::memory_order_relaxed);
+      return Status::OK();
+    }
+  }
+
+  UnpublishedWAL new_wal = WaitForAsyncWALPrecreate();
+  const uint64_t new_wal_number =
+      new_wal.writer ? new_wal.log_number : versions_->NewFileNumber();
+  const DBOptions db_options =
+      BuildDBOptions(immutable_db_options_, mutable_db_options_);
+  const size_t preallocate_block_size = GetWalPreallocateBlockSize(
+      static_cast_with_check<ColumnFamilyHandleImpl>(default_cf_handle_)
+          ->cfd()
+          ->GetLatestMutableCFOptions()
+          .write_buffer_size);
+  log::Writer* new_log = nullptr;
+  const std::string wal_dir = immutable_db_options_.GetWalDir();
+  mutex_.Unlock();
+  // No more data is written to the damaged WAL. If none reached the file, it
+  // holds no acknowledged write.
+  uint64_t damaged_wal_size = 0;
+  const bool damaged_wal_empty =
+      fs_->GetFileSize(LogFileName(wal_dir, damaged_wal_number), IOOptions(),
+                       &damaged_wal_size, /*dbg=*/nullptr)
+          .ok() &&
+      damaged_wal_size == 0;
+  IOStatus io_s;
+  if (new_wal.writer) {
+    io_s =
+        StartWALFile(write_options, PredecessorWALInfo(), new_wal.writer.get());
+    if (io_s.ok()) {
+      new_log = new_wal.writer.release();
+    }
+  } else {
+    io_s = CreateWAL(db_options, write_options, new_wal_number,
+                     /*recycle_log_number=*/0, preallocate_block_size,
+                     PredecessorWALInfo(), &new_log);
+  }
+  if (!io_s.ok()) {
+    // The new WAL was never used. Remove it, so that writes failing again and
+    // again do not leave files behind. The damaged WAL stays current and the
+    // next write tries again.
+    new_wal.Reset();
+    Status delete_s = env_->DeleteFile(LogFileName(wal_dir, new_wal_number));
+    if (!delete_s.ok() && !delete_s.IsNotFound()) {
+      ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                     "Failed to delete unused WAL #%" PRIu64 ": %s",
+                     new_wal_number, delete_s.ToString().c_str());
+    }
+    mutex_.Lock();
+    return static_cast<Status>(io_s);
+  }
+  mutex_.Lock();
+
+  log::Writer* unused_wal = nullptr;
+  {
+    InstrumentedMutexLock wl(&wal_write_mutex_);
+    auto& damaged_wal = logs_.back();
+    assert(damaged_wal.number == damaged_wal_number);
+    // Delete the damaged WAL rather than keep it if it is empty or no write to
+    // it was ever acknowledged, so that writes failing again and again do not
+    // add a WAL each.
+    if ((damaged_wal_empty ||
+         damaged_wal.writer->GetLastSeqnoRecorded() == 0) &&
+        !damaged_wal.IsSyncing() && !alive_wal_files_.back().getting_flushed &&
+        IsFileDeletionsEnabled()) {
+      unused_wal = damaged_wal.ReleaseWriter();
+      logs_.pop_back();
+      wals_total_size_.FetchSubRelaxed(alive_wal_files_.back().size);
+      alive_wal_files_.pop_back();
+      // Like a purge, so that GetSortedWalFiles() waits for the deletion
+      ++pending_purge_obsolete_files_;
+    } else {
+      // Its buffer is empty and no record is added to it again, so let later
+      // syncs of the WAL succeed
+      damaged_wal.writer->file()->reset_seen_error();
+    }
+    cur_wal_number_ = new_wal_number;
+    wal_empty_ = true;
+    wal_dir_synced_ = false;
+    logs_.emplace_back(cur_wal_number_, new_log);
+    alive_wal_files_.emplace_back(cur_wal_number_);
+    damaged_wal_number_.store(0, std::memory_order_relaxed);
+  }
+  ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                 "Switched from WAL #%" PRIu64 " to WAL #%" PRIu64
+                 " after a failed write%s",
+                 damaged_wal_number, new_wal_number,
+                 unused_wal != nullptr ? ", deleting the old WAL" : "");
+  MaybeScheduleAsyncWALPrecreate(preallocate_block_size);
+  if (unused_wal != nullptr) {
+    mutex_.Unlock();
+    delete unused_wal;
+    Status delete_s =
+        env_->DeleteFile(LogFileName(wal_dir, damaged_wal_number));
+    if (!delete_s.ok() && !delete_s.IsNotFound()) {
+      ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                     "Failed to delete unused WAL #%" PRIu64 ": %s",
+                     damaged_wal_number, delete_s.ToString().c_str());
+    }
+    mutex_.Lock();
+    if (--pending_purge_obsolete_files_ == 0) {
+      bg_cv_.SignalAll();
+    }
+  }
+  return Status::OK();
 }
 
 void DBImpl::ExtendWALRecoveryCutoff(uint64_t failed_wal_number) {
@@ -2249,6 +2395,13 @@ Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
       status = WriteBufferManagerStallWrites(write_context);
     }
   }
+  if (UNLIKELY(status.ok() && !write_options.disableWAL &&
+               damaged_wal_number_.load(std::memory_order_relaxed) != 0)) {
+    InstrumentedMutexLock l(&mutex_);
+    WaitForPendingWrites();
+    status = ReplaceDamagedWAL();
+  }
+
   InstrumentedMutexLock l(&wal_write_mutex_);
   if (status.ok() && wal_context->need_wal_sync) {
     // Wait until the parallel syncs are finished. Any sync process has to sync
@@ -2353,15 +2506,29 @@ IOStatus DBImpl::WriteToWAL(const WriteBatch& merged_batch,
   if (UNLIKELY(needs_locking)) {
     wal_write_mutex_.Lock();
   }
-  IOStatus io_s = log_writer->MaybeAddUserDefinedTimestampSizeRecord(
-      write_options, versions_->GetColumnFamiliesTimestampSizeForRecord());
+  IOStatus io_s;
+  if (UNLIKELY(damaged_wal_number_.load(std::memory_order_relaxed) ==
+               log_writer->get_log_number())) {
+    // A FlushWAL() failed after PreprocessWrite() chose this WAL
+    io_s = DamagedWALError(log_writer->get_log_number());
+  } else {
+    io_s = log_writer->MaybeAddUserDefinedTimestampSizeRecord(
+        write_options, versions_->GetColumnFamiliesTimestampSizeForRecord());
+  }
   TEST_SYNC_POINT_CALLBACK(
       "DBImpl::WriteToWAL:AfterMaybeAddUserDefinedTimestampSizeRecord", &io_s);
   if (!io_s.ok()) {
+    MarkWALDamaged(log_writer);
+    if (UNLIKELY(needs_locking)) {
+      wal_write_mutex_.Unlock();
+    }
     return io_s;
   }
   io_s = log_writer->AddRecord(write_options, log_entry, sequence);
   TEST_SYNC_POINT_CALLBACK("DBImpl::WriteToWAL:AfterAddRecord", &io_s);
+  if (!io_s.ok()) {
+    MarkWALDamaged(log_writer);
+  }
 
   if (UNLIKELY(needs_locking)) {
     wal_write_mutex_.Unlock();
@@ -2437,6 +2604,21 @@ IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
     const bool needs_locking = manual_wal_flush_ && !two_write_queues_;
     if (UNLIKELY(needs_locking)) {
       wal_write_mutex_.Lock();
+    }
+
+    if (UNLIKELY(needs_locking && replace_wal_after_write_error_)) {
+      if (damaged_wal_number_.load(std::memory_order_relaxed) ==
+          log_writer->get_log_number()) {
+        // A FlushWAL() failed and dropped the record added above
+        io_s = DamagedWALError(log_writer->get_log_number());
+      } else {
+        // Sync() would write the buffer first. Write it here, so that a
+        // failure to write it is told apart from a failure to sync.
+        io_s = log_writer->WriteBuffer(write_options);
+        if (!io_s.ok()) {
+          MarkWALDamaged(log_writer);
+        }
+      }
     }
 
     if (io_s.ok()) {

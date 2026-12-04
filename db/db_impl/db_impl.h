@@ -3074,6 +3074,17 @@ class DBImpl : public DB
   // This is lock-free because a WAL error can race with public SyncWAL().
   void ExtendWALRecoveryCutoff(uint64_t failed_wal_number);
 
+  // With replace_wal_after_write_error_, records that a write to the WAL of
+  // `log_writer` failed after it may have started a record, so no record may
+  // be added to that WAL again. REQUIRES: same synchronization as WriteToWAL()
+  void MarkWALDamaged(const log::Writer* log_writer);
+
+  // Switches from a WAL marked by MarkWALDamaged() to a new WAL, without
+  // switching memtables. The damaged WAL stays, like any older WAL, unless no
+  // write to it ever succeeded, in which case it is deleted.
+  // REQUIRES: mutex_ held, called by the write group leader.
+  Status ReplaceDamagedWAL();
+
   // Used by WriteImpl to update bg_error_ in case of memtable insert error.
   void HandleMemTableInsertFailure(const Status& nonok_memtable_insert_status);
 
@@ -3776,6 +3787,11 @@ class DBImpl : public DB
   // concurrent SyncWAL() reads this without taking the DB mutex.
   std::atomic<uint64_t> wal_recovery_cutoff_{0};
 
+  // Number of the current WAL if MarkWALDamaged() was called for it, else 0.
+  // Written by the write group leader, or under wal_write_mutex_ with
+  // manual_wal_flush_.
+  std::atomic<uint64_t> damaged_wal_number_{0};
+
   ColumnFamilyHandleImpl* persist_stats_cf_handle_ = nullptr;
 
   bool persistent_stats_cfd_exists_ = true;
@@ -4211,6 +4227,10 @@ class DBImpl : public DB
   // In 2PC these are the writes at Prepare phase.
   const bool two_write_queues_;
   const bool manual_wal_flush_;
+  // With paranoid_checks == false a failed WAL write does not stop writes.
+  // In the configurations where this is set, the next write goes to a new WAL
+  // instead of the one the failed write may have left a partial record in.
+  const bool replace_wal_after_write_error_;
 
   // LastSequence also indicates last published sequence visibile to the
   // readers. Otherwise LastPublishedSequence should be used.
