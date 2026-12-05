@@ -2496,8 +2496,13 @@ Status DBImpl::FlushWAL(const WriteOptions& write_options, bool sync) {
       // We need to lock wal_write_mutex_ since logs_ might change concurrently
       InstrumentedMutexLock wl(&wal_write_mutex_);
       log::Writer* cur_log_writer = logs_.back().writer;
+      const bool had_buffered_data = !cur_log_writer->file()->BufferIsEmpty();
       io_s = cur_log_writer->WriteBuffer(write_options);
-      if (!io_s.ok()) {
+      // A failed write of the buffer drops it. An error seen before writing,
+      // as after a failed sync not reported yet, keeps the buffer, and the
+      // WAL is not damaged.
+      if (!io_s.ok() && had_buffered_data &&
+          cur_log_writer->file()->BufferIsEmpty()) {
         MarkWALDamaged(cur_log_writer);
       }
     }

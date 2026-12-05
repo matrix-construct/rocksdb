@@ -3080,8 +3080,9 @@ class DBImpl : public DB
   void MarkWALDamaged(const log::Writer* log_writer);
 
   // Switches from a WAL marked by MarkWALDamaged() to a new WAL, without
-  // switching memtables. The damaged WAL stays, like any older WAL, unless no
-  // write to it ever succeeded, in which case it is deleted.
+  // switching memtables. The damaged WAL stays, like any older WAL, unless it
+  // is empty or no write to it was ever acknowledged, in which case it is
+  // deleted.
   // REQUIRES: mutex_ held, called by the write group leader.
   Status ReplaceDamagedWAL();
 

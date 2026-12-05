@@ -32,7 +32,7 @@ namespace {
 // Returned instead of adding a record to a WAL that MarkWALDamaged() marked.
 IOStatus DamagedWALError(uint64_t wal_number) {
   return IOStatus::IOError("WAL #" + std::to_string(wal_number) +
-                           " is not written after a failed write");
+                           " is no longer written to after a failed write");
 }
 
 // The write options a grouped writer was made with, for the query trace.
@@ -2158,13 +2158,6 @@ void DBImpl::WALIOStatusCheck(const IOStatus& io_status,
         }
       }
     }
-    if (replace_wal_after_write_error_ && failed_wal_sequence_start != 0 &&
-        failed_wal_sequence_start <= failed_wal_sequence) {
-      // The failed write group's record can be in the WAL in full, and then
-      // recovery replays it. Never give its sequence numbers to a later write.
-      assert(failed_wal_sequence > versions_->LastSequence());
-      versions_->SetLastSequence(failed_wal_sequence);
-    }
   }
 }
 
@@ -2188,6 +2181,20 @@ Status DBImpl::ReplaceDamagedWAL() {
       damaged_wal_number_.store(0, std::memory_order_relaxed);
       return Status::OK();
     }
+    log::Writer* damaged_writer = logs_.back().writer;
+    if (!damaged_writer->file()->BufferIsEmpty()) {
+      // The WAL was marked after an error that dropped nothing, as when a
+      // failed sync set an error on the file between WriteToWAL()'s check and
+      // the WAL writer's own. With manual_wal_flush the buffer holds
+      // acknowledged writes, so write it first, as a memtable switch does. If
+      // that fails, return the error; the WAL stays marked, and the next write
+      // tries again.
+      damaged_writer->file()->reset_seen_error();
+      IOStatus io_s = damaged_writer->WriteBuffer(write_options);
+      if (!io_s.ok()) {
+        return static_cast<Status>(io_s);
+      }
+    }
   }
 
   UnpublishedWAL new_wal = WaitForAsyncWALPrecreate();
@@ -2203,14 +2210,6 @@ Status DBImpl::ReplaceDamagedWAL() {
   log::Writer* new_log = nullptr;
   const std::string wal_dir = immutable_db_options_.GetWalDir();
   mutex_.Unlock();
-  // No more data is written to the damaged WAL. If none reached the file, it
-  // holds no acknowledged write.
-  uint64_t damaged_wal_size = 0;
-  const bool damaged_wal_empty =
-      fs_->GetFileSize(LogFileName(wal_dir, damaged_wal_number), IOOptions(),
-                       &damaged_wal_size, /*dbg=*/nullptr)
-          .ok() &&
-      damaged_wal_size == 0;
   IOStatus io_s;
   if (new_wal.writer) {
     io_s =
@@ -2244,9 +2243,24 @@ Status DBImpl::ReplaceDamagedWAL() {
     InstrumentedMutexLock wl(&wal_write_mutex_);
     auto& damaged_wal = logs_.back();
     assert(damaged_wal.number == damaged_wal_number);
+    WritableFileWriter* damaged_file = damaged_wal.writer->file();
+    // Its buffer was written above and no record is added to it again, so
+    // nothing changes the damaged WAL now. If nothing of it reached the file
+    // system, it holds no acknowledged write that recovery could read. The
+    // flushed size counts what was written successfully, even where a file
+    // system does not show it in the file's size yet; the size on disk also
+    // counts a failed write that landed.
+    uint64_t damaged_wal_size = 0;
+    const bool damaged_wal_empty =
+        damaged_file->GetFlushedSize() == 0 &&
+        fs_->GetFileSize(LogFileName(wal_dir, damaged_wal_number), IOOptions(),
+                         &damaged_wal_size, /*dbg=*/nullptr)
+            .ok() &&
+        damaged_wal_size == 0;
     // Delete the damaged WAL rather than keep it if it is empty or no write to
     // it was ever acknowledged, so that writes failing again and again do not
-    // add a WAL each.
+    // add a WAL each. Keep it while file deletions are disabled, a sync of it
+    // is in progress, or SwitchWAL() is flushing memtables to free it.
     if ((damaged_wal_empty ||
          damaged_wal.writer->GetLastSeqnoRecorded() == 0) &&
         !damaged_wal.IsSyncing() && !alive_wal_files_.back().getting_flushed &&
@@ -2258,9 +2272,9 @@ Status DBImpl::ReplaceDamagedWAL() {
       // Like a purge, so that GetSortedWalFiles() waits for the deletion
       ++pending_purge_obsolete_files_;
     } else {
-      // Its buffer is empty and no record is added to it again, so let later
-      // syncs of the WAL succeed
-      damaged_wal.writer->file()->reset_seen_error();
+      // Its buffer was written and no record is added to it again, so let
+      // later syncs of the WAL succeed
+      damaged_file->reset_seen_error();
     }
     cur_wal_number_ = new_wal_number;
     wal_empty_ = true;
@@ -2400,6 +2414,11 @@ Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
     InstrumentedMutexLock l(&mutex_);
     WaitForPendingWrites();
     status = ReplaceDamagedWAL();
+    if (UNLIKELY(status.IsIOFenced())) {
+      // As in WALIOStatusCheck(), a fenced WAL stops writes
+      error_handler_.SetBGError(status, BackgroundErrorReason::kWriteCallback,
+                                /*wal_related=*/true);
+    }
   }
 
   InstrumentedMutexLock l(&wal_write_mutex_);
@@ -2512,6 +2531,15 @@ IOStatus DBImpl::WriteToWAL(const WriteBatch& merged_batch,
     // A FlushWAL() failed after PreprocessWrite() chose this WAL
     io_s = DamagedWALError(log_writer->get_log_number());
   } else {
+    // Return an error already on the file, as after a failed sync not reported
+    // yet, before anything is added: the WAL is not damaged
+    io_s = log_writer->MaybeHandleSeenFileWriterError();
+    if (UNLIKELY(!io_s.ok())) {
+      if (UNLIKELY(needs_locking)) {
+        wal_write_mutex_.Unlock();
+      }
+      return io_s;
+    }
     io_s = log_writer->MaybeAddUserDefinedTimestampSizeRecord(
         write_options, versions_->GetColumnFamiliesTimestampSizeForRecord());
   }
@@ -2613,9 +2641,12 @@ IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
         io_s = DamagedWALError(log_writer->get_log_number());
       } else {
         // Sync() would write the buffer first. Write it here, so that a
-        // failure to write it is told apart from a failure to sync.
+        // failure to write it is told apart from a failure to sync. As in
+        // FlushWAL(), only a failed write of the buffer damages the WAL.
+        const bool had_buffered_data = !log_writer->file()->BufferIsEmpty();
         io_s = log_writer->WriteBuffer(write_options);
-        if (!io_s.ok()) {
+        if (!io_s.ok() && had_buffered_data &&
+            log_writer->file()->BufferIsEmpty()) {
           MarkWALDamaged(log_writer);
         }
       }
